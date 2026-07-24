@@ -153,8 +153,8 @@ class MCUUpGradeManager private constructor(
 
                         }
                     }else if(buffer[3] ==  0x0A.toByte()){
-                        spm.isCanBusUpdate(false )
                         onUpGradeListener?.onFinish(file?.name?:"")
+                        //spm.isCanBusUpdate(false )
                         isBoteSend = false
                     }else if(buffer[3] ==  0x02.toByte()){
                         onUpGradeListener?.onError("Code exceeds decoder board capacity.")
