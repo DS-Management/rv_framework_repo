@@ -194,46 +194,67 @@ class MCUUpGradeManager private constructor(
 
     private fun loadFile(onLoaded: (() -> Unit)? = null) {
         fileBuffer.clear()
-        file?.let { f ->
-            scope.launch {
-                if (f.exists()) {
-                    fileLength = getFileLength(f)
-                    AppLogUtil.e("UPDE文件大小 ：$fileLength")
+        val f = file ?: run {
+            onUpGradeListener?.onError("No upgrade file specified")
+            return
+        }
 
-                    FileInputStream(f).use { input ->
-                        val buffer = ByteArray(64)
-                        var bytesRead: Int
-                        var index = 0
-
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            val chunk = buffer.copyOfRange(0, bytesRead)
-                            val type = if (input.available() == 0) 0x04 else 0x03
-                            val packet = byteArrayOf(0x2E, 0xE0.toByte(), (chunk.size + 1).toByte(), type.toByte()) + chunk
-                            fileBuffer.add(packet)
-                            index++
-                        }
-                    }
-
-                    fileMaxProgress = fileBuffer.size.toFloat()
-
-                    // 计算 CRC
-                    matchCodeCrc { crc ->
-                        isLoadFinish = true
-                        setCrc(crc)
-                        AppLogUtil.e("setCrc")
-                        //withContext(Dispatchers.Main) {
-                            onUpGradeListener?.onStart()
-                            onLoaded?.invoke()
-                        //}
-                    }
-                } else {
+        scope.launch {
+            try {
+                if (!f.exists() || !f.isFile) {
                     withContext(Dispatchers.Main) {
                         onUpGradeListener?.onError("The upgrade file does not exist")
                     }
+                    return@launch
+                }
+
+                fileLength = f.length()
+                AppLogUtil.e("UPDE文件大小 ：$fileLength")
+
+                // 一次性读入内存，避免多次磁盘 I/O 导致 EIO 崩溃
+                val fileBytes = f.readBytes()
+                if (fileBytes.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        onUpGradeListener?.onError("Upgrade file is empty")
+                    }
+                    return@launch
+                }
+
+                // 在内存中一次性完成切片与 CRC 累加计算
+                var sum = 0
+                val chunkSize = 64
+                val totalBytes = fileBytes.size
+
+                for (b in fileBytes) {
+                    sum += (b.toInt() and 0xFF)
+                }
+
+                var offset = 0
+                while (offset < totalBytes) {
+                    val end = (offset + chunkSize).coerceAtMost(totalBytes)
+                    val chunk = fileBytes.copyOfRange(offset, end)
+                    val isLastPacket = (end == totalBytes)
+                    val type = if (isLastPacket) 0x04 else 0x03
+                    val packet = byteArrayOf(0x2E, 0xE0.toByte(), (chunk.size + 1).toByte(), type.toByte()) + chunk
+                    fileBuffer.add(packet)
+                    offset = end
+                }
+
+                fileMaxProgress = fileBuffer.size.toFloat()
+                isLoadFinish = true
+                setCrc(sum)
+                AppLogUtil.e("setCrc: $sum, fileBuffer size: ${fileBuffer.size}")
+
+                withContext(Dispatchers.Main) {
+                    onUpGradeListener?.onStart()
+                    onLoaded?.invoke()
+                }
+            } catch (e: Exception) {
+                AppLogUtil.e("loadFile failed: ${e.message}", e)
+                withContext(Dispatchers.Main) {
+                    onUpGradeListener?.onError("Read file failed: ${e.localizedMessage ?: "I/O error"}")
                 }
             }
-        } ?: run {
-            onUpGradeListener?.onError("No upgrade file specified")
         }
     }
 
@@ -337,21 +358,26 @@ class MCUUpGradeManager private constructor(
     private fun matchCodeCrc(onResult: (Int) -> Unit) {
         file?.let { f ->
             scope.launch {
-                if (f.exists()) {
-                    var sum = 0
-                    FileInputStream(f).use { stream ->
-                        var byteRead: Int
-                        while (stream.read().also { byteRead = it } != -1) {
-                            sum += byteRead
+                try {
+                    if (f.exists() && f.isFile) {
+                        val fileBytes = f.readBytes()
+                        var sum = 0
+                        for (b in fileBytes) {
+                            sum += (b.toInt() and 0xFF)
+                        }
+                        withContext(Dispatchers.Main) {
+                            onResult(sum)
+                        }
+                        AppLogUtil.e("Sum of bytes: $sum")
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            onUpGradeListener?.onError("文件未找到")
                         }
                     }
+                } catch (e: Exception) {
+                    AppLogUtil.e("matchCodeCrc failed: ${e.message}", e)
                     withContext(Dispatchers.Main) {
-                        onResult(sum)
-                    }
-                    AppLogUtil.e("Sum of bytes: $sum")
-                } else {
-                    withContext(Dispatchers.Main) {
-                        onUpGradeListener?.onError("文件未找到")
+                        onUpGradeListener?.onError("Read file failed: ${e.localizedMessage ?: "I/O error"}")
                     }
                 }
             }
