@@ -14,6 +14,31 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 
+/**
+ * MCU 升级错误封装，包含错误码与错误信息。
+ */
+data class McuUpgradeError(
+    val code: Int,
+    val message: String
+) {
+    companion object {
+        const val CODE_EXCEEDS_CAPACITY = 0x02
+        const val BURNING_ERROR = 0x03
+        const val NO_SPI_FLASH = 0x05
+        const val INCORRECT_FIXED_CODE = 0x0B
+        const val CRC_ERROR = 0x0C
+        const val PASSWORD_ERROR = 0x0D
+        const val STANDBY_MODE = 0x0E
+        const val PRIVATE_KEY_ERROR = 0x0F
+
+        const val NO_FILE_SPECIFIED = -1
+        const val FILE_NOT_EXIST = -2
+        const val FILE_EMPTY = -3
+        const val IO_ERROR = -4
+        const val UNKNOWN = -99
+    }
+}
+
 class MCUUpGradeManager private constructor(
     private val productId: Int = 0,
     private val file : File? = null,
@@ -25,7 +50,18 @@ class MCUUpGradeManager private constructor(
         fun onStart()
         fun onProgress(progress: Float)
         fun onFinish(filePath: String)
-        fun onError(error: String)
+        fun onError(error: McuUpgradeError) {
+            onError(error.message)
+        }
+        fun onError(error: String) {}
+    }
+
+    private fun notifyError(error: McuUpgradeError) {
+        onUpGradeListener?.onError(error)
+    }
+
+    private fun notifyError(code: Int, message: String) {
+        notifyError(McuUpgradeError(code, message))
     }
 
     class Builder {
@@ -157,28 +193,28 @@ class MCUUpGradeManager private constructor(
                         //spm.isCanBusUpdate(false )
                         isBoteSend = false
                     }else if(buffer[3] ==  0x02.toByte()){
-                        onUpGradeListener?.onError("Code exceeds decoder board capacity.")
+                        notifyError(0x02, "Code exceeds decoder board capacity.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x03.toByte()){
-                        onUpGradeListener?.onError("Burning error, burning process terminated.")
+                        notifyError(0x03, "Burning error, burning process terminated.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x05.toByte()){
-                        onUpGradeListener?.onError("No SPI-FLASH detected.")
+                        notifyError(0x05, "No SPI-FLASH detected.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x0B.toByte()){
-                        onUpGradeListener?.onError("Incorrect fixed code.")
+                        notifyError(0x0B, "Incorrect fixed code.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x0C.toByte()){
-                        onUpGradeListener?.onError("CRC error.")
+                        notifyError(0x0C, "CRC error.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x0D.toByte()){
-                        onUpGradeListener?.onError("Password error.")
+                        notifyError(0x0D, "Password error.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x0E.toByte()){
-                        onUpGradeListener?.onError("Decoder board is in IAP standby mode.")
+                        notifyError(0x0E, "Decoder board is in IAP standby mode.")
                         isBoteSend = false
                     }else if(buffer[3] ==  0x0F.toByte()){
-                        onUpGradeListener?.onError("Private key error.")
+                        notifyError(0x0F, "Private key error.")
                         isBoteSend = false
                     }
 
@@ -195,7 +231,7 @@ class MCUUpGradeManager private constructor(
     private fun loadFile(onLoaded: (() -> Unit)? = null) {
         fileBuffer.clear()
         val f = file ?: run {
-            onUpGradeListener?.onError("No upgrade file specified")
+            notifyError(McuUpgradeError.NO_FILE_SPECIFIED, "No upgrade file specified")
             return
         }
 
@@ -203,7 +239,7 @@ class MCUUpGradeManager private constructor(
             try {
                 if (!f.exists() || !f.isFile) {
                     withContext(Dispatchers.Main) {
-                        onUpGradeListener?.onError("The upgrade file does not exist")
+                        notifyError(McuUpgradeError.FILE_NOT_EXIST, "The upgrade file does not exist")
                     }
                     return@launch
                 }
@@ -215,7 +251,7 @@ class MCUUpGradeManager private constructor(
                 val fileBytes = f.readBytes()
                 if (fileBytes.isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        onUpGradeListener?.onError("Upgrade file is empty")
+                        notifyError(McuUpgradeError.FILE_EMPTY, "Upgrade file is empty")
                     }
                     return@launch
                 }
@@ -371,13 +407,13 @@ class MCUUpGradeManager private constructor(
                         AppLogUtil.e("Sum of bytes: $sum")
                     } else {
                         withContext(Dispatchers.Main) {
-                            onUpGradeListener?.onError("文件未找到")
+                            notifyError(McuUpgradeError.FILE_NOT_EXIST, "文件未找到")
                         }
                     }
                 } catch (e: Exception) {
                     AppLogUtil.e("matchCodeCrc failed: ${e.message}", e)
                     withContext(Dispatchers.Main) {
-                        onUpGradeListener?.onError("Read file failed: ${e.localizedMessage ?: "I/O error"}")
+                        notifyError(McuUpgradeError.IO_ERROR, "Read file failed: ${e.localizedMessage ?: "I/O error"}")
                     }
                 }
             }
