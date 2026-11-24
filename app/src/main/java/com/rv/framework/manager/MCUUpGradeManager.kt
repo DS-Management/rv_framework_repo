@@ -7,8 +7,11 @@ import com.rv.framework.utils.HexUtil
 import com.rv.framework.utils.StringUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -35,6 +38,7 @@ data class McuUpgradeError(
         const val FILE_NOT_EXIST = -2
         const val FILE_EMPTY = -3
         const val IO_ERROR = -4
+        const val HANDSHAKE_TIMEOUT = -5
         const val UNKNOWN = -99
     }
 }
@@ -57,6 +61,7 @@ class MCUUpGradeManager private constructor(
     }
 
     private fun notifyError(error: McuUpgradeError) {
+        handshakeJob?.cancel()
         onUpGradeListener?.onError(error)
     }
 
@@ -71,11 +76,21 @@ class MCUUpGradeManager private constructor(
         fun build() = MCUUpGradeManager(productId, file,onUpGradeListener)
     }
 
+    companion object {
+        /** 握手重试间隔 (毫秒，高频 700ms 探测让 MCU 开机后立即捕获) */
+        private const val HANDSHAKE_INTERVAL_MS = 700L
+        /** 最大重试次数 (700ms * 50次 = 35 秒，足够覆盖 MCU 15~20秒重启) */
+        private const val MAX_HANDSHAKE_RETRIES = 50
+    }
+
     override fun toString(): String {
         return "MCUUpGradeManager(productId=$productId, file=${file?.path})"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var handshakeJob: Job? = null
+    @Volatile
+    private var isHandshakeDone = false
 
     private val head = 0x2E.toByte()
     private val common = byteArrayOf(0x41, 0x42, 0x43, 0x44, 0x12, 0x34, 0x56, 0x78)
@@ -174,6 +189,11 @@ class MCUUpGradeManager private constructor(
             }
             when(buffer[1]){
                 0xE1.toByte()->{
+                    if (!isHandshakeDone) {
+                        isHandshakeDone = true
+                        handshakeJob?.cancel()
+                        AppLogUtil.i("MCU 响应 IAP 命令，停止握手重试任务")
+                    }
                     if(buffer[3] ==  0x81.toByte()){
                         if(fileBuffer.size > 0) {
                             sendFF().apply {
@@ -304,16 +324,45 @@ class MCUUpGradeManager private constructor(
 
     fun start() {
         localBuffer.clear()
+        isHandshakeDone = false
+        isBoteSend = false
+        handshakeJob?.cancel()
         scope.launch {
             if (isLoadFinish && currentCrc != -1 && fileMaxProgress.toInt() == fileBuffer.size) {
                 withContext(Dispatchers.Main) {
                     onUpGradeListener?.onStart()
                 }
-                switchIAP()
+                startHandshakeWithRetry()
             } else {
                 loadFile {
                     AppLogUtil.e("文件加载完后自动继续")
                     start() // 文件加载完后自动继续
+                }
+            }
+        }
+    }
+
+    /**
+     * 启动 IAP 握手重试循环，周期性发送 switchIAP 指令，直到 MCU 回应或达到最大尝试次数。
+     */
+    private fun startHandshakeWithRetry() {
+        handshakeJob?.cancel()
+        isHandshakeDone = false
+        handshakeJob = scope.launch {
+            var retries = 0
+            while (isActive && !isHandshakeDone && retries < MAX_HANDSHAKE_RETRIES) {
+                AppLogUtil.i("发送 switchIAP (尝试 ${retries + 1}/$MAX_HANDSHAKE_RETRIES)")
+                switchIAP()
+                retries++
+                delay(HANDSHAKE_INTERVAL_MS)
+            }
+            if (!isHandshakeDone && isActive) {
+                AppLogUtil.e("MCU 握手超时，尝试了 $retries 次未收到回应")
+                withContext(Dispatchers.Main) {
+                    notifyError(
+                        McuUpgradeError.HANDSHAKE_TIMEOUT,
+                        "MCU handshake timeout (no response after ${retries * HANDSHAKE_INTERVAL_MS / 1000}s)"
+                    )
                 }
             }
         }
@@ -462,6 +511,7 @@ class MCUUpGradeManager private constructor(
     }
 
     fun cancel() {
+        handshakeJob?.cancel()
         scope.cancel()
         AppLogUtil.e("MCU升级任务已取消")
     }
